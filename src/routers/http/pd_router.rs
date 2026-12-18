@@ -400,15 +400,28 @@ fn select_stage(
         } else {
             context.decode_cache
         };
-        let picked = cache.select_prepared(
-            &projected,
-            prepared,
-            if stage == Stage::Prefill {
-                "prefill"
-            } else {
-                "decode"
-            },
-        )?;
+        let picked = if stage == Stage::Prefill {
+            // Use exactly the same eligible indices as the projected workers.
+            // Unknown work on any one of them keeps request-count routing.
+            let backlog = (!unknown_backlog).then(|| {
+                selected_indices
+                    .iter()
+                    .map(|&index| {
+                        loads
+                            .get(&(stage, endpoints[index].clone()))
+                            .map_or(0, |load| load.active_prefill_tokens)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            cache.select_prepared_with_backlog(
+                &projected,
+                prepared,
+                "prefill",
+                backlog.as_deref(),
+            )?
+        } else {
+            cache.select_prepared(&projected, prepared, "decode")?
+        };
         (picked, None, None)
     } else {
         let picked =
@@ -4816,6 +4829,46 @@ mod admission_tests {
             })
             .collect();
         assert_eq!(seen, [cycle.as_slice(), cycle.as_slice()].concat());
+    }
+
+    #[test]
+    fn cache_miss_reads_admitted_prefill_tokens_and_respects_unknown_work() {
+        use crate::policies::{CacheAwarePolicy, KvRequestTokens};
+        use crate::routers::http::pd_types::PdLoadSample;
+
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let cache = CacheAwarePolicy::new();
+        let rr = RoundRobinPolicy::new();
+        let prompt = [1_u32, 2, 3, 4];
+        let prepared = cache
+            .prepare_selection(&p, KvRequestTokens::Shared(Some(&prompt)), None, None, None)
+            .unwrap();
+        let ctx = PdRequestContext {
+            prefill_cache: Some(&prepared),
+            ..context()
+        };
+        let mut loads = Loads::new();
+        let key = |i: usize| (Stage::Prefill, PdEndpoint::for_worker(p[i].as_ref()));
+        for (index, requests, tokens) in [(0, 1, 8192), (1, 2, 512)] {
+            loads.insert(
+                key(index),
+                PdLoadSample {
+                    prefill_requests: requests,
+                    active_prefill_tokens: tokens,
+                    ..Default::default()
+                },
+            );
+        }
+        let choose = |loads: &Loads| {
+            select_pd_pair(loads, &p, &d, &cache, &rr, &ctx, true)
+                .unwrap()
+                .prefill
+                .worker_index
+        };
+        assert_eq!(choose(&loads), 1);
+        loads.get_mut(&key(1)).unwrap().unknown_prefill_requests = 1;
+        assert_eq!(choose(&loads), 0);
     }
 
     #[test]

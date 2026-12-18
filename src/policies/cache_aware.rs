@@ -381,6 +381,19 @@ impl CacheAwarePolicy {
         prepared: Option<&PreparedCacheSelection>,
         stage: &'static str,
     ) -> Option<usize> {
+        self.select_prepared_with_backlog(workers, prepared, stage, None)
+    }
+
+    /// On a Prefill miss the admission ledger can distinguish a queue of
+    /// short prompts from an equally long queue of large prompts. Backlog is
+    /// in worker order, in prompt tokens, and must cover the entire pool.
+    pub(crate) fn select_prepared_with_backlog(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        prepared: Option<&PreparedCacheSelection>,
+        stage: &'static str,
+        backlog: Option<&[u64]>,
+    ) -> Option<usize> {
         let healthy = get_healthy_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
@@ -403,9 +416,16 @@ impl CacheAwarePolicy {
             .map(|(_, rate)| *rate)
             .fold(0.0_f64, f64::max);
         let use_prefix = !imbalanced && best_rate > self.config.cache_threshold as f64;
+        // Preserve the explicit imbalance guard and prefix-hit behavior.
+        // A partial table must never make an unpriced worker look idle.
+        let token_load = backlog.filter(|loads| {
+            stage == "prefill" && !use_prefix && !imbalanced && loads.len() == workers.len()
+        });
+        let min_tokens = token_load.and_then(|loads| healthy.iter().map(|&i| loads[i]).min());
         let position = Self::pick_least_loaded(
             (0..healthy.len())
                 .filter(|&i| !use_prefix || matches[i].1 == best_rate)
+                .filter(|&i| token_load.map(|loads| loads[healthy[i]]) == min_tokens)
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
@@ -417,6 +437,8 @@ impl CacheAwarePolicy {
             stage,
             if imbalanced {
                 "load_imbalance"
+            } else if token_load.is_some() {
+                "prefix_miss_tokens"
             } else if use_prefix {
                 "prefix_hit"
             } else {
@@ -857,6 +879,30 @@ mod tests {
             .collect();
         policy.init_workers(&workers);
         (policy, workers)
+    }
+
+    #[test]
+    fn miss_uses_prefill_tokens_only_with_complete_backlog() {
+        let run = |stage, backlog: Option<&[u64]>, hit| {
+            let (policy, workers) = cache_fixture(2, Default::default());
+            let tokens = &[1, 2, 3, 4];
+            let prompt = || KvRequestTokens::Shared(Some(tokens));
+            if hit {
+                policy.record_prompt(&workers[0], prompt(), Some("m"), None, None);
+            }
+            workers[0].increment_load();
+            workers[1].increment_load();
+            workers[1].increment_load();
+            let prepared = policy.prepare_selection(&workers, prompt(), Some("m"), None, None);
+            policy.select_prepared_with_backlog(&workers, prepared.as_ref(), stage, backlog)
+        };
+        let loads = Some(&[8192, 512][..]);
+        assert_eq!(run("prefill", loads, false), Some(1));
+        assert_eq!(run("prefill", loads, true), Some(0));
+        assert_eq!(run("prefill", Some(&[8192]), false), Some(0));
+        assert_eq!(run("prefill", Some(&[512, 512]), false), Some(0));
+        assert_eq!(run("decode", loads, false), Some(0));
+        assert_eq!(run("prefill", None, false), Some(0));
     }
 
     #[test]

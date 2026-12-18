@@ -228,11 +228,24 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 1. **Balanced mode** (when load is even):
    - Find worker with highest prefix match for the request
    - If match rate > `cache_threshold`: route to that worker (cache hit)
-   - Otherwise: route to worker with lowest load
+   - Otherwise: route to the worker with the lowest load, using the Prefill miss rule below when applicable
 
 2. **Imbalanced mode** (when load is skewed):
    - Route to worker with lowest load (shortest queue)
    - Still updates the tree to maintain cache state
+
+On an HTTP P/D Prefill miss (including a match at or below the threshold),
+the router ranks eligible workers by in-flight prompt tokens, then by
+request count. It reports `prefix_miss_tokens` for this decision.
+For example, two 256-token requests can represent less work than a single
+8192-token request. The admission ledger supplies the counts without KV
+events. They describe admitted work, not remaining execution time or the
+number of uncached tokens.
+
+If any eligible worker has unpriced work, the prepared prefix information
+is incomplete, or the imbalance guard fires, the policy falls back to
+request count. This rule does not affect prefix hits, Decode or regular
+routing.
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 
