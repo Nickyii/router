@@ -227,12 +227,25 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 1. **Balanced mode** (when load is even):
    - Find worker with highest prefix match for the request
-   - If match rate > `cache_threshold`: route to that worker (cache hit)
+   - If match rate > `cache_threshold`: prefer that worker (subject to the Prefill queue check below)
    - Otherwise: route to worker with lowest load
 
 2. **Imbalanced mode** (when load is skewed):
    - Route to worker with lowest load (shortest queue)
    - Still updates the tree to maintain cache state
+
+For a partial hit in P/D Prefill, the policy estimates the cost of waiting
+behind other requests. Let `r` be the best match fraction and `gap` the
+difference in active requests between the least busy best match and the
+least busy eligible worker. If `gap * (1 - r) > r`, select by request count
+and report `prefix_queue`. With a 50% match, one extra request preserves
+the hit and two allow a spill. Full hits keep their preference unless the
+existing imbalance guard fires.
+
+This estimate assumes that queued requests have similar unmatched work.
+It can cost additional prefill computation and cache space when that
+assumption fails. It does not require worker KV events. Regular and Decode
+routing are unchanged.
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 

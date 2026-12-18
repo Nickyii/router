@@ -402,7 +402,20 @@ impl CacheAwarePolicy {
             .iter()
             .map(|(_, rate)| *rate)
             .fold(0.0_f64, f64::max);
-        let use_prefix = !imbalanced && best_rate > self.config.cache_threshold as f64;
+        let hit = !imbalanced && best_rate > self.config.cache_threshold as f64;
+        // On Prefill, waiting behind several partial hits can cost more than
+        // recomputing a cold prompt. Approximate each excess request by this
+        // request's unmatched fraction. Count only the gap to the least busy
+        // eligible worker, and use the least busy of all equally good matches.
+        let spill = hit && stage == "prefill" && best_rate < 1.0 && {
+            let warm_load = (0..healthy.len())
+                .filter(|&i| matches[i].1 == best_rate)
+                .map(|i| workers[healthy[i]].load())
+                .min()?;
+            let gap = warm_load.saturating_sub(min_load);
+            gap as f64 * (1.0 - best_rate) > best_rate
+        };
+        let use_prefix = hit && !spill;
         let position = Self::pick_least_loaded(
             (0..healthy.len())
                 .filter(|&i| !use_prefix || matches[i].1 == best_rate)
@@ -417,6 +430,8 @@ impl CacheAwarePolicy {
             stage,
             if imbalanced {
                 "load_imbalance"
+            } else if spill {
+                "prefix_queue"
             } else if use_prefix {
                 "prefix_hit"
             } else {
@@ -857,6 +872,43 @@ mod tests {
             .collect();
         policy.init_workers(&workers);
         (policy, workers)
+    }
+
+    #[test]
+    fn prefill_spills_only_when_excess_suffix_work_outweighs_the_hit() {
+        let run = |stage, gap, ids: &[u32]| {
+            let (policy, workers) = cache_fixture(
+                2,
+                CacheAwareConfig {
+                    cache_threshold: 0.3,
+                    ..Default::default()
+                },
+            );
+            policy.record_prompt(
+                &workers[0],
+                KvRequestTokens::Shared(Some(&[1, 2, 8, 9])),
+                Some("model"),
+                None,
+                None,
+            );
+            for _ in 0..gap {
+                workers[0].increment_load();
+            }
+            policy.select_worker_with_inputs(
+                &workers,
+                KvRequestTokens::Shared(Some(ids)),
+                Some("model"),
+                None,
+                None,
+                stage,
+            )
+        };
+        let half = &[1, 2, 3, 4];
+        assert_eq!(run("prefill", 1, half), Some(0));
+        assert_eq!(run("prefill", 2, half), Some(1));
+        assert_eq!(run("prefill", 3, &[1, 2, 8, 9]), Some(0));
+        assert_eq!(run("decode", 2, half), Some(0));
+        assert_eq!(run("regular", 2, half), Some(0));
     }
 
     #[test]
